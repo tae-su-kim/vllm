@@ -164,7 +164,7 @@ class RejectionSampler(nn.Module):
         # [num_tokens, vocab_size]
         # NOTE(woosuk): `target_logits` can be updated in place inside the
         # `apply_sampling_constraints` function.
-        target_logits = apply_sampling_constraints(
+        target_logits, target_is_probs = apply_sampling_constraints(
             target_logits,
             metadata.cu_num_draft_tokens,
             sampling_metadata,
@@ -182,6 +182,7 @@ class RejectionSampler(nn.Module):
             synthetic_mode=self.synthetic_mode,
             synthetic_conditional_rates=self.synthetic_conditional_rates,
             use_fp64_gumbel=self.use_fp64_gumbel,
+            target_is_probs=target_is_probs,
         )
 
         logprobs_tensors = None
@@ -190,7 +191,9 @@ class RejectionSampler(nn.Module):
                 sampling_metadata.max_num_logprobs,
                 metadata,
                 logits,
-                target_logits if self.is_processed_logprobs_mode else raw_target_logits,
+                (target_logits.log() if target_is_probs else target_logits)
+                if self.is_processed_logprobs_mode
+                else raw_target_logits,
                 bonus_sampler_output.logprobs_tensors.logprobs,
                 output_token_ids,
             )
@@ -409,6 +412,7 @@ def rejection_sample(
     synthetic_mode: bool = False,
     synthetic_conditional_rates: torch.Tensor | None = None,
     use_fp64_gumbel: bool = False,
+    target_is_probs: bool = False,
 ) -> torch.Tensor:
     assert draft_token_ids.ndim == 1
     assert draft_probs is None or draft_probs.ndim == 2
@@ -469,7 +473,10 @@ def rejection_sample(
             return output_token_ids
 
     # Compute probability distribution from target logits.
-    target_probs = target_logits.softmax(dim=-1, dtype=torch.float32)
+    if target_is_probs:
+        target_probs = target_logits.contiguous()
+    else:
+        target_probs = target_logits.softmax(dim=-1, dtype=torch.float32)
     assert target_probs.is_contiguous()
 
     # Sample recovered tokens for each position.
@@ -511,7 +518,7 @@ def apply_sampling_constraints(
     logits: torch.Tensor,  # [num_tokens, vocab_size]
     cu_num_draft_tokens: torch.Tensor,  # [batch_size]
     sampling_metadata: SamplingMetadata,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, bool]:
     """Process logits based on sampling metadata.
 
     This function applies temperature scaling to the logits,
@@ -525,13 +532,15 @@ def apply_sampling_constraints(
             temperature and whether greedy sampling is used.
 
     Returns:
-        torch.Tensor: Processed logits if non-greedy sampling is used,
-        otherwise returns the original logits.
+        A ``(tensor, is_probs)`` tuple. ``tensor`` holds processed logits
+        (``is_probs=False``), or renormalized probabilities
+        (``is_probs=True``) when the FlashInfer top-p fast path is taken.
+        For greedy decoding, returns the original logits.
     """
     assert logits.ndim == 2
     assert cu_num_draft_tokens.ndim == 1
     if sampling_metadata.all_greedy:
-        return logits
+        return logits, False
 
     num_tokens = logits.shape[0]
     temperature = expand_batch_to_tokens(
@@ -560,9 +569,25 @@ def apply_sampling_constraints(
             num_tokens,
         )
 
+    if top_k is None and top_p is not None and logits.is_cuda:
+        # Top-p-only fast path: renormalize probabilities with FlashInfer
+        # instead of the sort-based mask, which is slow for large vocabs.
+        # Returns probabilities (is_probs=True) so the caller can skip
+        # re-computing softmax over the masked logits.
+        from vllm.v1.sample.ops.topk_topp_sampler import (
+            flashinfer_sampler_supported,
+        )
+
+        if flashinfer_sampler_supported():
+            import flashinfer
+
+            probs = logits.softmax(dim=-1, dtype=torch.float32)
+            probs = flashinfer.sampling.top_p_renorm_probs(probs.contiguous(), top_p)
+            return probs, True
+
     # NOTE(woosuk): `apply_top_k_top_p` uses sorting to calculate the mask,
     # which is slow for large vocab sizes. This may cause performance issues.
-    return apply_top_k_top_p(logits, top_k, top_p)
+    return apply_top_k_top_p(logits, top_k, top_p), False
 
 
 def expand_batch_to_tokens(
