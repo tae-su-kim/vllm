@@ -49,6 +49,14 @@ from vllm.utils.import_utils import has_deep_gemm
 
 logger = init_logger(__name__)
 
+# For thin-N shards (N <= 512, e.g. small moe_intermediate_size under high TP),
+# DeepGemm only beats the tuned Triton kernel once the batch is large enough to
+# amortize its per-expert 128-row alignment padding. Below this many tokens,
+# fall back to Triton; above it (prefill chunks), DeepGemm's grouped GEMM wins
+# by ~2x (measured on H200: 256 experts, N=512/K=6144 + N=6144/K=256 at
+# M_sum=64k: 755us vs ~1650us Triton).
+DEEP_GEMM_THIN_N_MIN_M = 4096
+
 
 def _valid_deep_gemm_shape(M: int, N: int, K: int) -> bool:
     align = get_mk_alignment_for_contiguous_layout()[0]
@@ -85,11 +93,12 @@ def _valid_deep_gemm(
             align,
         )
         return False
-    elif N <= 512:
+    elif N <= 512 and M < DEEP_GEMM_THIN_N_MIN_M:
         logger.debug_once(
-            "DeepGemm disabled for N <= 512. M: %s, N: %s, K: %s. "
+            "DeepGemm disabled for N <= 512 and M < %s. M: %s, N: %s, K: %s. "
             "This means we will fallback to triton "
             "for this specific shape for further speed up.",
+            DEEP_GEMM_THIN_N_MIN_M,
             M,
             N,
             K,
